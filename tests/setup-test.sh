@@ -96,9 +96,24 @@ if [ -z "$DESKTOP" ] || [ ! -d "$PREFIX/drive_c/users" ]; then
     echo; echo "$FAILED check(s) failed."; exit 1
 fi
 mkdir -p "$DESKTOP" && touch "$DESKTOP/Rhino 9.lnk" "$DESKTOP/notes.txt"
+# A user who followed the old native-GDI+ workaround has Microsoft's DLL in the
+# prefix and a *gdiplus=native override. Repair must remove both.
+printf 'Microsoft native stub\n' > "$PREFIX/drive_c/windows/system32/gdiplus.dll"
+in_home WINEPREFIX="$PREFIX" "$WINE" reg add 'HKCU\Software\Wine\DllOverrides' /v '*gdiplus' /t REG_SZ /d native /f >/dev/null 2>&1 || true
 if in_home bash "$REPO/tools/deploy-rhino.sh" --prefix "$PREFIX" --wine "$WINE" --skip-desktop > "$T/repair.log" 2>&1
 then pass "deploy-rhino.sh repair finishes"; else fail "deploy-rhino.sh repair finishes"; tail -15 "$T/repair.log"; fi
 stop_prefix
+check "Repair removes the native gdiplus.dll" \
+    bash -c 'grep -aq "Wine builtin DLL" "$1"' _ "$PREFIX/drive_c/windows/system32/gdiplus.dll"
+if grep -q '"\*gdiplus"="native"' "$PREFIX/user.reg"; then
+    fail "Repair removes the *gdiplus=native override"
+else
+    pass "Repair removes the *gdiplus=native override"
+fi
+doctor_out="$(in_home "$T/.local/bin/rhino-linux" --doctor 2>&1)"
+if echo "$doctor_out" | grep -q "Wine builtin" && ! echo "$doctor_out" | grep -q "Microsoft native"
+then pass "rhino-linux --doctor reports builtin GDI+"
+else fail "rhino-linux --doctor reports builtin GDI+"; echo "$doctor_out" | sed 's/^/  /'; fi
 check "DXVK config placed next to Rhino.exe" test -f "$RHINO_SYS/dxvk.conf"
 check "installer's Desktop shortcut removed" test ! -e "$DESKTOP/Rhino 9.lnk"
 check "other Desktop files kept" test -e "$DESKTOP/notes.txt"

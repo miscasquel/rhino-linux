@@ -165,6 +165,27 @@ else
     "$WINE_BIN" regsvr32 /s actxprxy.dll || true
 fi
 
+# Native GDI+ (winetricks' gdiplus verb, or a gdiplus.dll copied in by hand) is
+# no longer needed: patch 32 makes Wine's builtin gdiplus draw Grasshopper's
+# canvas. The native DLL makes every modal dialog hang, so a repair removes it
+# and its DLL override; Wine then loads the builtin from its runtime.
+gdiplus_removed=0
+for arch_dir in system32 syswow64; do
+    gdiplus_dll="$TARGET_PREFIX/drive_c/windows/$arch_dir/gdiplus.dll"
+    if [ -f "$gdiplus_dll" ] && ! grep -a -q 'Wine builtin DLL' "$gdiplus_dll" 2>/dev/null; then
+        echo "      [INFO] Removing native gdiplus.dll ($arch_dir); Wine's builtin is used"
+        rm -f "$gdiplus_dll"
+        gdiplus_removed=1
+    fi
+    rm -f "$gdiplus_dll".wine-builtin-*
+done
+"$WINE_BIN" reg delete 'HKCU\Software\Wine\DllOverrides' /v '*gdiplus' /f >/dev/null 2>&1 || true
+if [ "$gdiplus_removed" -eq 1 ]; then
+    # Wine keeps its builtin DLLs in the prefix; put the runtime's back.
+    "$WINE_BIN" wineboot -u >/dev/null 2>&1 || true
+    timeout 20 "$WINESERVER_BIN" -w 2>/dev/null || true
+fi
+
 # wineboot only installs the 32-bit Gecko, but Rhino is 64-bit: its HTML views
 # (RhinoScript's Rhino.HtmlBox) need the 64-bit one. Also fixes older prefixes.
 GECKO64_MSI="${XDG_CACHE_HOME:-$HOME/.cache}/wine/wine-gecko-2.47.4-x86_64.msi"

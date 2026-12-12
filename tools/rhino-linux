@@ -50,7 +50,7 @@ case "$(basename "$0")" in
     rhino-9) NAME_VERSION=9 ;;
 esac
 SELF="$0" ORIG_ARGS=("$@")
-STOP=0 FRESH=0
+STOP=0 FRESH=0 DOCTOR=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
@@ -59,6 +59,7 @@ while [ $# -gt 0 ]; do
         --version=*) REQ_VERSION="${1#--version=}"; shift ;;
         --fresh) FRESH=1; shift ;;
         --stop) STOP=1; shift ;;
+        --doctor) DOCTOR=1; shift ;;
         -h|--help)
             echo "Usage: rhino-linux [OPTIONS] [file.3dm ...]"
             echo ""
@@ -67,6 +68,7 @@ while [ $# -gt 0 ]; do
             echo "  --version N      Open Rhino N (7, 8 or 9); default: the newest installed"
             echo "  --fresh          Restart wineserver before launch (fixes Cloud Zoo port 1717)"
             echo "  --stop           Stop Rhino: the version given, or every installed version"
+            echo "  --doctor         Print the Wine runtime, prefix, GDI+ and font state, then exit"
             echo ""
             echo "Installed: $(rhino_installed_versions | sed 's/^/Rhino /' | paste -sd, - | sed 's/,/, /g')"
             echo ""
@@ -165,6 +167,76 @@ fi
 RHINO_NAME="$(find_rhino_dir "$WINEPREFIX" "${REQ_VERSION:-$RHINO_VERSIONS}" || echo "Rhino ${REQ_VERSION:-9}")"
 RHINO_DIR="$WINEPREFIX/drive_c/Program Files/$RHINO_NAME/System"
 RHINO_MAJOR="$(rhino_version_of_dir "$RHINO_NAME")"
+
+# GDI+ identity: Microsoft's DLL renders Grasshopper's canvas but makes every
+# modal dialog hang; Wine's builtin, with patch 32, does both. Repairs remove the
+# native file, and every launch forces the builtin so a stale prefix keeps working.
+gdiplus_identity() {
+    local dll="$1"
+    if [ ! -f "$dll" ]; then
+        echo "not in the prefix (Wine builtin from the runtime)"
+    elif grep -a -q 'Wine builtin DLL' "$dll" 2>/dev/null; then
+        echo "Wine builtin ($(stat -c %s "$dll") bytes)"
+    elif grep -a -q 'Microsoft' "$dll" 2>/dev/null; then
+        echo "Microsoft native ($(stat -c %s "$dll") bytes) - breaks modal dialogs"
+    else
+        echo "unknown ($(stat -c %s "$dll") bytes)"
+    fi
+}
+
+gdiplus_override() {
+    { sed -n 's/^"\*gdiplus"="\(.*\)"/\1/p' "$WINEPREFIX/user.reg" 2>/dev/null || true; } | head -1
+}
+
+doctor() {
+    echo "Rhino on Linux doctor"
+    echo "  Wine:        $("$WINE_BIN" --version 2>/dev/null || echo "$WINE_BIN (not runnable)")"
+    echo "  Wine binary: $WINE_BIN"
+    echo "  Prefix:      $WINEPREFIX"
+    echo "  Rhino:       ${RHINO_NAME:-not installed}"
+    if [ -n "$RHINO_DIR" ] && [ -d "$RHINO_DIR" ]; then
+        echo "  Rhino dir:   $RHINO_DIR"
+    fi
+    local gh="$RHINO_DIR/../Plug-ins/Grasshopper/Grasshopper.dll"
+    if [ -f "$gh" ]; then
+        echo "  Grasshopper: installed ($gh)"
+    else
+        echo "  Grasshopper: not found"
+    fi
+    local runtime_dll="" cand
+    for cand in "$(dirname "$WINE_BIN")/lib/wine/x86_64-windows/gdiplus.dll" \
+                "$(dirname "$WINE_BIN")/../lib/wine/x86_64-windows/gdiplus.dll" \
+                "$(dirname "$WINE_BIN")/dlls/gdiplus/x86_64-windows/gdiplus.dll"; do
+        if [ -f "$cand" ]; then runtime_dll="$cand"; break; fi
+    done
+    if [ -n "$runtime_dll" ]; then
+        echo "  gdiplus:     runtime:  $(gdiplus_identity "$runtime_dll")"
+    else
+        echo "  gdiplus:     runtime:  gdiplus.dll not found next to $WINE_BIN"
+    fi
+    echo "               system32: $(gdiplus_identity "$WINEPREFIX/drive_c/windows/system32/gdiplus.dll")"
+    echo "               syswow64: $(gdiplus_identity "$WINEPREFIX/drive_c/windows/syswow64/gdiplus.dll")"
+    local override
+    override="$(gdiplus_override)"
+    echo "               *gdiplus override: ${override:-none}"
+    local fonts
+    fonts=$( { find "$WINEPREFIX/drive_c/windows/Fonts" -maxdepth 1 -type f \( -iname '*.ttf' -o -iname '*.otf' -o -iname '*.ttc' \) 2>/dev/null || true; } | wc -l)
+    echo "  Fonts:       $fonts Windows font files in the prefix"
+}
+
+if [ "$DOCTOR" -eq 1 ]; then
+    doctor
+    exit 0
+fi
+
+if [ -d "$WINEPREFIX/drive_c" ]; then
+    if { [ -f "$WINEPREFIX/drive_c/windows/system32/gdiplus.dll" ] &&
+         ! grep -a -q 'Wine builtin DLL' "$WINEPREFIX/drive_c/windows/system32/gdiplus.dll" 2>/dev/null; } ||
+       grep -q '^"\*gdiplus"="[^"]*native' "$WINEPREFIX/user.reg" 2>/dev/null; then
+        echo "warning: this prefix has Microsoft's gdiplus.dll, which makes Rhino's dialog boxes hang." >&2
+        echo "         Rhino will use Wine's builtin instead; Repair removes the file and its override." >&2
+    fi
+fi
 
 # End every process in the prefix, which runs in this Flatpak instance (others
 # are stopped through their broker): ask Wine to end its processes, then the
@@ -367,7 +439,10 @@ unset PYTHONUSERBASE PYTHONPATH PYTHONHOME PYTHONSTARTUP
 # DLL overrides:
 # - vcomp140=builtin: Wine's vcomp, with the 64-bit dynamic loops Rhino's rdk.rhp uses.
 # - d3dcompiler_47=native,builtin: Required for complex HLSL shader compiling.
-export WINEDLLOVERRIDES="vcomp140=builtin;d3dcompiler_47=native,builtin;${WINEDLLOVERRIDES:-}"
+# - *gdiplus=builtin: patch 32 draws Grasshopper's canvas with Wine's GDI+;
+#   Microsoft's DLL makes modal dialogs hang. Forced last so a stale
+#   user.reg override can't bring the native DLL back.
+export WINEDLLOVERRIDES="vcomp140=builtin;d3dcompiler_47=native,builtin;${WINEDLLOVERRIDES:-};*gdiplus=builtin"
 
 # Every version is "Rhino.exe"; its own window class (Wine patch 11) lets the
 # taskbar show Rhino 7, 8 and 9 apart, each under its menu entry's icon.

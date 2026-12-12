@@ -192,6 +192,11 @@ too. The Flatpak keeps Rhino and its Windows environments in
   `rhino-linux --stop`.
 - **Cloud Zoo sign-in doesn't come back to Rhino**: start Rhino with
   `rhino-linux --fresh`.
+- **Rhino's dialogs hang** after a manual `winetricks gdiplus` or a copied-in
+  Microsoft `gdiplus.dll`: that DLL fixes the Grasshopper canvas but breaks every
+  modal dialog. **Repair** removes it and its override, and Rhino always forces
+  Wine's builtin GDI+ at launch. `rhino-linux --doctor` prints the Wine runtime,
+  prefix, GDI+ identity and override, fonts and Grasshopper installation.
 - **No printers in Rhino's Print dialog**: printing goes through CUPS. Install
   your distribution's CUPS client library (`libcups2`, `cups-libs`), and `cups-pdf`
   for a "print to PDF" printer.
@@ -248,8 +253,14 @@ Then pick the GPU under **Tools › Options › Rhino Render**, in **Device sett
 ## What the patches do
 
 Stock Wine crashes, shows blank panels or misplaces windows with Rhino. This
-project keeps 30 patches for Wine 12.0-rc1 (in [`patches/`](patches)), one per
+project keeps 31 patches for Wine 12.0-rc1 (in [`patches/`](patches)), one per
 feature they fix:
+
+- **Grasshopper canvas**: Wine's builtin `gdiplus` now draws compound pens
+  (list and tree wires), round line joins (component capsule corners) and round
+  dash caps and closes the last path figure like Microsoft's DLL (the left edge of
+  every node), so the native `gdiplus.dll` — which makes every modal dialog
+  hang — is no longer needed.
 
 - **Stability and speed**: `std::system_error`, a Vulkan
   acquire that can't freeze Rhino, faster start (Rhino 8 ready in about 6 s

@@ -1,0 +1,6 @@
+*.exe
+*.raw
+*.png
+*.log
+*.txt
+out/

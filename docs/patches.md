@@ -1,6 +1,6 @@
 # Wine Patches Reference
 
-This repository keeps 30 patches against Wine 12.0-rc1 to run McNeel Rhinoceros 8 and Rhino 9 (and Rhino 7 and 5) on Linux, under X11 or Xwayland. Patches that fix the same feature are one patch; each section below says what was wrong, what the patch does, and how it was checked.
+This repository keeps 31 patches against Wine 12.0-rc1 to run McNeel Rhinoceros 8 and Rhino 9 (and Rhino 7 and 5) on Linux, under X11 or Xwayland. Patches that fix the same feature are one patch; each section below says what was wrong, what the patch does, and how it was checked.
 
 Until 1.5.9 there were 54 patches. 1.5.11 merged follow-ups into the patch they follow up, and removed eight patches that had no effect for Rhino or worked against Windows' behavior: see [Removed in 1.5.11](#removed-in-1511) and [Old numbers](#old-numbers).
 
@@ -40,6 +40,7 @@ Until 1.5.9 there were 54 patches. 1.5.11 merged follow-ups into the patch they 
 | 29 | [`29-vcomp-static-loop-wrap`](../patches/29-vcomp-static-loop-wrap.patch) | `vcomp` | 32-bit static OpenMP loop counts with extreme bounds |
 | 30 | [`30-winex11-unmanage-captionless-popups`](../patches/30-winex11-unmanage-captionless-popups.patch) | `winex11.drv` | Rhino 9's autocomplete list stays under the command line |
 | 31 | [`31-win32u-layered-window-client-surfaces`](../patches/31-win32u-layered-window-client-surfaces.patch) | `win32u` | Rhino 9's popup toolbars and tooltips aren't black |
+| 32 | [`32-gdiplus-compound-lines-round-joins`](../patches/32-gdiplus-compound-lines-round-joins.patch) | `gdiplus` | Grasshopper's list/tree wires, rounded capsule corners, round dash caps and node left edges |
 
 ---
 
@@ -241,6 +242,12 @@ Until 1.5.9 there were 54 patches. 1.5.11 merged follow-ups into the patch they 
 - **Problem**: Rhino 9's popup toolbars (middle click) and tooltips are WPF windows with per-pixel alpha. WPF gives them a Direct3D device, so DXVK makes a Vulkan surface on each, but draws them with `UpdateLayeredWindow`. A window with a GL or Vulkan surface has its client area clipped out of its window surface, where the client window is meant to show; patch 07 renders the client windows of layered windows offscreen, so for these windows nothing was left. Up to Wine 11 an empty clip meant no clip; Wine 12.0-rc1 clips everything (upstream commit c9afae15), so the colors never reached the X window: the popups and tooltips were solid black.
 - **Solution**: windows drawn with `UpdateLayeredWindow` keep their whole surface; their client surfaces aren't clipped out of it. Layered windows that use `SetLayeredWindowAttributes` and other windows are clipped as before.
 - **Checked**: a test program with a D3D9Ex device on a layered window (`GetDC` on the back buffer, then `UpdateLayeredWindow`) was black on 12.0-rc1 and shows its colors and alpha with the patch, as on 11.20. Rhino 9.1 under Mutter: the middle-click popup, its cascading toolbar and the tooltips are drawn. Rhino 8's popup, not a layered window, is unchanged.
+
+### Patch 32: Compound Pens, Round Joins, Round Dash Caps and Closed Figures
+- **Subsystem**: `dlls/gdiplus/graphicspath.c`, `dlls/gdiplus/tests/graphicspath.c`
+- **Problem**: Grasshopper draws its wires with `Pen.CompoundArray`, `Pen.DashPattern` and `DashCap.Round`, and its component capsules with `LineJoin.Round`. Wine 12.0-rc1 ignored all three: `GdipWidenPath` printed `unimplemented pen compoundline` and stroked a single solid line (a list wire that should be two parallel strands came out as one 5-px line, a tree wire as a solid 5-px line instead of capsules), treated `LineJoinRound` as a bevel (visible at the capsule corners and on every zig-zag edge), and used flat ends for `DashCapRound`. `GdipClosePathFigures` (behind `GraphicsPath.CloseAllFigures`) closed every subpath except the last, so the closing segment was not stroked: the left edge of every Grasshopper node, panel and text capsule. The native Microsoft `gdiplus.dll` draws all of it, which is why the canvas only matched with the native DLL — and that DLL makes every modal dialog hang.
+- **Solution**: `GdipWidenPath` splits a compound pen into its ink bands (each band is stroked between its two offsets, with the full pen width's caps so the ends stay on the dash's original cross-section); `LineJoinRound` emits the same one-cubic-Bezier outer arc and inner bevel as GDI+ (the inner side is not rounded); and `DashCapRound`/`DashCapTriangle` are drawn inside the dash length, which keeps the gaps that GDI+ leaves. Round dash caps are shortened by the cap radius before widening, matching the dash lengths measured from Microsoft's DLL. `GdipClosePathFigures` now also closes the final subpath, so the closing segment (the left edge of a rounded rectangle/capsule) is stroked.
+- **Checked**: the `tests/gdiplus-parity` harness runs the same primitives through Wine's builtin and Microsoft's `gdiplus.dll` and diffs the raw BGRA pixels. A 5-px compound pen on a straight line now produces the same eight points as the native DLL; a 10-px V with `LineJoinRound` produces the same 16 points (the outer corners are three-point Bezier arcs, the inner corners two line points); dashed lines with round caps have the same dash and gap runs as native. A node/panel capsule drawn with `CloseAllFigures` now shows its left edge; Wine's `graphicspath` test suite passes (1303 tests, 0 failures) and includes new `test_widen_compound`, `test_widen_round_join` and `test_closepathfigures` cases. In Rhino 9 / Grasshopper the canvas uses Wine's builtin `gdiplus`, so the native DLL and the dialog hangs are no longer needed.
 
 ---
 
