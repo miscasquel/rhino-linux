@@ -34,6 +34,21 @@ ObjectServer:TryDownloadMissingPlugins = false
 These silenced expected GH notifications. They are now `true`. Backup:
 `/home/miquel/rhino-wp1/live-backup-20261213/grasshopper_kernel.xml.pre-notification-fix`.
 
+## Missing-plugin dialog hang (Squid Font List)
+
+Opening the torus definition with a missing **Squid (ShapeDiver Edition) Font List**
+object showed GH's “Unrecognized Objects” dialog, then Rhino/GH became
+unresponsive. Live process inspection showed the main thread spinning at ~24%
+CPU with an established HTTPS connection, i.e. Grasshopper's automatic
+missing-plugin downloader, not a dead dialog.
+
+`ObjectServer:TryDownloadMissingPlugins` is now `false`. The compatibility and
+plugin-loading notifications stay `true`, so the missing-object dialog still
+appears and `Close` can skip the unknown object and continue opening the file
+with the component missing. The dialog's manual “Download and Install” path is
+still available if Squid is wanted. Backup:
+`/home/miquel/rhino-wp1/live-backup-20261213/grasshopper_kernel.xml.before-download-toggle`.
+
 ## Known workaround, not a plugin fix
 
 LunchBox 2026.11.23.0 ships EPPlus 7.4.1.0; Karamba3D 3.1.60921 requires EPPlus
