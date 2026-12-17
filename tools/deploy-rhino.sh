@@ -838,7 +838,7 @@ Icon=rhino9
 Terminal=false
 Type=Application
 Categories=Graphics;3DGraphics;Engineering;
-MimeType=application/x-3dm;
+MimeType=application/x-3dm;application/x-grasshopper-definition;
 NoDisplay=true
 StartupNotify=true
 EOF
@@ -856,7 +856,7 @@ Icon=rhino9
 Terminal=false
 Type=Application
 Categories=Utility;
-MimeType=application/x-rhino-installer;application/x-rhino-package;application/x-grasshopper-assembly;application/x-grasshopper-userobject;
+MimeType=application/x-rhino-installer;application/x-rhino-package;application/x-grasshopper-assembly;application/x-grasshopper-userobject;application/x-grasshopper-definition;
 StartupNotify=true
 EOF
 )" || true
