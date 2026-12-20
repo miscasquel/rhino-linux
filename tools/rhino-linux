@@ -25,9 +25,12 @@ ENV_PREFIX="${RHINO_PREFIX:-${WINEPREFIX:-}}"
 
 # Locate companion asset directory
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rhino-linux"
+# The launcher's own copies come first: the data folder keeps copies deploy-rhino.sh
+# made, which an app update doesn't refresh. Only dxvk-rhino.conf, which the user may
+# edit there (the app's Expert tools), is read from the data folder first.
 find_asset() {
     local name="$1"
-    if [ -f "$DATA_DIR/$name" ]; then
+    if [ "$name" = dxvk-rhino.conf ] && [ -f "$DATA_DIR/$name" ]; then
         echo "$DATA_DIR/$name"
     elif [ -f "$SCRIPT_DIR/$name" ]; then
         echo "$SCRIPT_DIR/$name"
@@ -35,6 +38,8 @@ find_asset() {
         echo "$SCRIPT_DIR/tools/$name"
     elif [ -f "$SCRIPT_DIR/../tools/$name" ]; then
         echo "$SCRIPT_DIR/../tools/$name"
+    elif [ -f "$DATA_DIR/$name" ]; then
+        echo "$DATA_DIR/$name"
     fi
 }
 
@@ -56,7 +61,7 @@ case "$(basename "$0")" in
     rhino-9) NAME_VERSION=9 ;;
 esac
 SELF="$0" ORIG_ARGS=("$@")
-STOP=0 FRESH=0
+STOP=0 FRESH=0 PREPARE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
@@ -65,6 +70,8 @@ while [ $# -gt 0 ]; do
         --version=*) REQ_VERSION="${1#--version=}"; shift ;;
         --fresh) FRESH=1; shift ;;
         --stop) STOP=1; shift ;;
+        --prepare) PREPARE="dotnet shaders"; shift ;;
+        --prepare=*) PREPARE="${1#--prepare=}"; PREPARE="${PREPARE//,/ }"; shift ;;
         -h|--help)
             echo "Usage: rhino-linux [OPTIONS] [file.3dm ...]"
             echo ""
@@ -73,6 +80,9 @@ while [ $# -gt 0 ]; do
             echo "  --version N      Open Rhino N (7, 8 or 9); default: the newest installed"
             echo "  --fresh          Restart wineserver before launch (fixes Cloud Zoo port 1717)"
             echo "  --stop           Stop Rhino: the version given, or every installed version"
+            echo "  --prepare[=dotnet,shaders]  Precompile Rhino's .NET code (Rhino 8 and 9) and let"
+            echo "                   the graphics driver compile its shaders (Rhino opens, draws"
+            echo "                   each display mode and closes), for a smoother first use"
             echo ""
             echo "Installed: $(rhino_installed_versions | sed 's/^/Rhino /' | paste -sd, - | sed 's/,/, /g')"
             echo ""
@@ -164,6 +174,8 @@ forward_to_broker() {
     python3 "$BROKER" run "$prefix" -- "$SELF" "$@"
 }
 if [ "$STOP" -eq 0 ] && use_broker && [ -d "$WINEPREFIX" ]; then
+    # --prepare there ends when this launcher does (the app's Cancel); Rhino doesn't
+    if [ -n "$PREPARE" ]; then export RHINO_BROKER_CANCEL=1; else unset RHINO_BROKER_CANCEL; fi
     rc=0; forward_to_broker "$WINEPREFIX" "${ORIG_ARGS[@]}" || rc=$?
     [ "$rc" -eq 3 ] || exit "$rc"
 fi
@@ -189,7 +201,7 @@ stop_prefix() {
         echo "warning: Rhino runs in another instance that can't be stopped from here; close it from its window" >&2
         return 1
     fi
-    WINEPREFIX="$prefix" "$WINESERVER_BIN" -w 2>/dev/null || true
+    WINEPREFIX="$prefix" timeout 60 "$WINESERVER_BIN" -w 2>/dev/null || true
 }
 
 if [ "$STOP" -eq 1 ]; then
@@ -203,17 +215,23 @@ if [ "$STOP" -eq 1 ]; then
         # "Rhino is stuck": every installed version, plus the legacy prefix.
         prefixes="$( { rhino_legacy_prefix; for v in $RHINO_VERSIONS; do rhino_prefix_for "$v"; done; } | sort -u)"
     fi
+    stop_status=0
     while IFS= read -r prefix; do
         [ -d "$prefix/drive_c" ] || continue
         echo "Stopping Rhino Wine prefix ($prefix)..."
         if use_broker; then
             rc=0; RHINO_PREFIX="$prefix" forward_to_broker "$prefix" --stop >/dev/null || rc=$?
-            [ "$rc" -eq 3 ] || continue
+            [ "$rc" -eq 0 ] && continue
+            [ "$rc" -eq 3 ] || { stop_status=1; continue; }
         fi
-        stop_prefix "$prefix" || true
+        stop_prefix "$prefix" || stop_status=1
     done <<< "$prefixes"
-    echo "Rhino Wine prefix stopped."
-    exit 0
+    if [ "$stop_status" -eq 0 ]; then
+        echo "Rhino Wine prefix stopped."
+    else
+        echo "error: Rhino could not be stopped in every prefix" >&2
+    fi
+    exit "$stop_status"
 fi
 if [ "$FRESH" -eq 1 ]; then
     echo "Restarting wineserver for clean http.sys state..."
@@ -235,12 +253,20 @@ if [ ! -x "$WINE_BIN" ] || [ ! -d "$RHINO_DIR" ]; then
 fi
 
 # Convert Linux paths or file:// URIs to Windows paths
+# A file in the prefix's drive_c goes by its C: path: Wine leaves the prefix's own
+# folder out of directory listings, so the Windows shell can't find anything inside
+# it through Z:. Rhino adds the model it opens to its recent files (MFC asks the shell
+# for the file), and a model passed through Z: made Rhino crash while it started.
+drive_c="$(readlink -f "$WINEPREFIX/drive_c" 2>/dev/null || true)"
 args=()
 for arg in "$@"; do
+    decoded_arg="$arg"
     if [[ "$arg" =~ ^file:// ]]; then
-        arg="${arg#file://}"
+        # a URI's %XX escapes; a plain path is taken as it is (a name may contain %)
+        decoded_arg="$(python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.unquote(sys.argv[1]))' \
+                       "${arg#file://}" 2>/dev/null)" || decoded_arg="${arg#file://}"
+        arg="$decoded_arg"
     fi
-    decoded_arg=$(printf '%b' "${arg//%/\\x}")
     # A file the sandbox couldn't reach comes through the document portal, in a
     # folder of its own where any other file is a hidden temporary one: Rhino's
     # save renames the model to name.3dmbak there, so the model vanished from its
@@ -255,8 +281,15 @@ for arg in "$@"; do
     fi
     if [ -e "$decoded_arg" ]; then
         abs_arg="$(readlink -f "$decoded_arg")"
-        args+=("Z:${abs_arg//\//\\}")
-    elif [[ "$arg" == ?:* || "$arg" == -* || "$arg" =~ ^/[a-zA-Z] ]]; then
+        if [ -n "$drive_c" ] && [[ "$abs_arg" == "$drive_c"/* ]]; then
+            rel="${abs_arg#"$drive_c"/}"
+            args+=("C:\\${rel//\//\\}")
+        else
+            args+=("Z:${abs_arg//\//\\}")
+        fi
+    elif [[ "$arg" == ?:* || "$arg" == -* || "$arg" =~ ^/[a-zA-Z]+([=:].*)?$ ]]; then
+        # a Windows path or a Rhino switch (/nosplash, /runscript=...); a Linux path
+        # has another / and goes through Z: below
         args+=("$arg")
     elif [[ "$arg" == /* ]]; then
         args+=("Z:${arg//\//\\}")
@@ -265,14 +298,32 @@ for arg in "$@"; do
     fi
 done
 
-# WebView2 mode: real Edge WebView2 enabled for panels and Cloud Zoo (Rhino 8 and 9)
+# WebView2 for the panels, the Script Editor and Cloud Zoo sign-in (Rhino 8 and 9):
+# RHINO_WEBVIEW=native (default): WebView2-Linux, Wine's own WebView2Loader.dll with a
+#   Linux Chromium (CEF) host from the runtime's lib/wine-webview2; no Edge needed.
+# RHINO_WEBVIEW=edge: Microsoft's Edge WebView2 runtime installed in the prefix.
+# RHINO_WEBVIEW2=0 (older setting): no browser at all, a stub answers instead.
 ms="$WINEPREFIX/drive_c/Program Files (x86)/Microsoft"
+RHINO_WEBVIEW="${RHINO_WEBVIEW-$(rhino_config_get RHINO_WEBVIEW)}"
+wv2_host="${WINE_WEBVIEW2_HOST:-$(dirname "$WINE_BIN")/../lib/wine-webview2/wv2host}"
+if [ "$RHINO_MAJOR" != 7 ] && [ "${RHINO_WEBVIEW2:-1}" = "1" ] && [ "${RHINO_WEBVIEW:-native}" != edge ] \
+   && [ ! -x "$wv2_host" ]; then
+    echo "rhino-linux: WebView2-Linux is not in this Wine runtime; using Edge WebView2" >&2
+    RHINO_WEBVIEW=edge
+fi
 if [ "$RHINO_MAJOR" = 7 ]; then
     :  # Rhino 7 has no embedded browser
 elif [ "${RHINO_WEBVIEW2:-1}" = "1" ]; then
     [ -d "$ms/EdgeWebView.disabled" ] && mv "$ms/EdgeWebView.disabled" "$ms/EdgeWebView"
     [ -d "$ms/EdgeCore.disabled" ] && mv "$ms/EdgeCore.disabled" "$ms/EdgeCore"
     unset WEBVIEW2_BROWSER_EXECUTABLE_FOLDER
+    if [ "${RHINO_WEBVIEW:-native}" = edge ]; then
+        # Rhino's own WebView2Loader.dll, which starts Edge's msedgewebview2.exe
+        export WINEDLLOVERRIDES="webview2loader=n;${WINEDLLOVERRIDES:-}"
+    else
+        export WINEDLLOVERRIDES="webview2loader=b;${WINEDLLOVERRIDES:-}"
+        [ -n "${WINE_WEBVIEW2_HOST:-}" ] && export WINE_WEBVIEW2_HOST
+    fi
 else
     wv2stub="$WINEPREFIX/drive_c/wv2stub"
     if [ ! -f "$wv2stub/msedgewebview2.exe" ]; then
@@ -452,7 +503,7 @@ fi
 # This instance runs the prefix's wineserver: take the broker, so that later
 # launches run here. If another instance just took it, run there instead.
 if use_broker; then
-    rc=0; python3 "$BROKER" claim "$WINEPREFIX" || rc=$?
+    rc=0; python3 "$BROKER" claim "$WINEPREFIX" "$$" || rc=$?   # kept while this launcher lives
     if [ "$rc" -eq 4 ]; then
         rc=0; forward_to_broker "$WINEPREFIX" "${ORIG_ARGS[@]}" || rc=$?
         exit "$rc"
@@ -518,9 +569,16 @@ if [ "$RHINO_HIP" != 0 ] && [ -n "$hip_lib" ] && [ -e "$bridges_dir/amdhip64_6.d
     # shellcheck source=rhino-hip.sh
     . "$hip_lib"
     if hip_target="$(hip_supported_gpu "$WINEPREFIX")"; then
-        if ! hip_runtime_installed; then
+        # after a failed download, Rhino starts without waiting for it again for a day
+        hip_failed="${XDG_CACHE_HOME:-$HOME/.cache}/rhino-linux/hip-download-failed"
+        if ! hip_runtime_installed && ! [ -n "$(find "$hip_failed" -mmin -1440 2>/dev/null)" ]; then
             echo "rhino-linux: downloading AMD's HIP runtime for Cycles on $hip_target (about 45 MB)" >&2
-            hip_runtime_install || echo "rhino-linux: could not download the HIP runtime; Cycles uses the CPU" >&2
+            if hip_runtime_install; then
+                rm -f "$hip_failed"
+            else
+                mkdir -p "$(dirname "$hip_failed")" && touch "$hip_failed"
+                echo "rhino-linux: could not download the HIP runtime; Cycles uses the CPU (next try in a day)" >&2
+            fi
         fi
         if hip_runtime_installed; then
             export RHINO_HIP_RUNTIME="$HIP_RUNTIME_DIR"
@@ -585,6 +643,25 @@ if [[ "$RHINO_SCALE" =~ ^[0-9]+$ ]] && [ "$RHINO_SCALE" -ge 100 ] && [ "$RHINO_S
     fi
 fi
 
+# WPF drawing, chosen in the app or with RHINO_WPF=hardware|software: Rhino's WPF panels
+# and dialogs draw with Direct3D 9 on the GPU (hardware, the default), or in software if
+# the GPU draws them wrong or crashes. WPF falls back to software by itself only when it
+# can't create a Direct3D device; this is Windows' own switch for everything else.
+RHINO_WPF="${RHINO_WPF-$(rhino_config_get RHINO_WPF)}"
+want_wpf=0; [ "$RHINO_WPF" = software ] && want_wpf=1
+# Rhino 7's WPF panels and popups render black through Direct3D 9 (deploy-rhino.sh):
+# it always draws them in software, whatever the setting.
+[ "$RHINO_MAJOR" = 7 ] && want_wpf=1
+current_wpf="$(awk '/^\[Software\\\\Microsoft\\\\Avalon.Graphics\]/ { s = 1; next } /^\[/ { s = 0 }
+                    s && /^"DisableHWAcceleration"=dword:/ { sub(/.*dword:/, ""); sub(/\r$/, ""); print }' \
+               "$WINEPREFIX/user.reg" 2>/dev/null)"
+[[ "$current_wpf" =~ ^[0-9a-fA-F]+$ ]] && current_wpf=$((16#$current_wpf))
+# no value draws with the GPU; while the prefix's wineserver runs, user.reg may be stale
+if [ "${current_wpf:-0}" != "$want_wpf" ] || "$WINESERVER_BIN" -k0 2>/dev/null; then
+    WINEDEBUG=-all "$WINE_BIN" reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration \
+        /t REG_DWORD /d "$want_wpf" /f >/dev/null 2>&1 || true
+fi
+
 # Windows colors, chosen in the app or with RHINO_COLORS=dark|light: with Rhino's dark
 # mode, the menus, message boxes, file dialogs and plain dialog controls it leaves to
 # Windows stay light unless Windows' own colors are dark. Empty leaves the prefix's own.
@@ -643,5 +720,138 @@ EOF
     done
 fi
 
+# Rhino reads /runscript="..." from its raw command line, and Wine quotes an argument
+# with spaces in a way Rhino doesn't parse, so a batch file starts Rhino with it.
+rhino_write_start_bat() {
+    local macro="$1" a; shift
+    {
+        printf '@"C:\\Program Files\\%s\\System\\Rhino.exe" /runscript="%s"' "$RHINO_NAME" "${macro//\"/}"
+        for a in "$@"; do
+            # cmd has no escape for " inside quotes, and expands %...%: leave such an argument out
+            case "$a" in *'"'*|*%*|*$'\n'*) echo "rhino-linux: can't pass $a through cmd; left out" >&2; continue ;; esac
+            printf ' "%s"' "$a"
+        done
+        printf '\r\n'
+    } > "$WINEPREFIX/drive_c/users/Public/rhino-linux-start.bat"
+}
+
+rhino_run_with_script() {
+    local macro="$1"; shift
+    rhino_write_start_bat "$macro" "$@"
+    "$WINE_BIN" cmd /c 'C:\users\Public\rhino-linux-start.bat'
+    # cmd may return before Rhino has closed; a sign-in can take a while, not hours
+    timeout 3600 "$WINESERVER_BIN" -w 2>/dev/null || true
+    rm -f "$WINEPREFIX/drive_c/users/Public/rhino-linux-start.bat"
+}
+
+# Rhino 8 and 9's .NET assemblies precompiled with Microsoft's crossgen2 for the
+# prefix's .NET runtime (downloaded once from NuGet, about 12 MB, kept in the cache).
+rhino_precompile_dotnet() {
+    local prefix="$1" major="$2" pf runtime cache tool pkg tmp
+    pf="$prefix/drive_c/Program Files"
+    runtime="$(ls "$pf/dotnet/shared/Microsoft.NETCore.App" 2>/dev/null | sort -V | tail -n 1)"
+    if [ -z "$runtime" ]; then
+        echo "rhino-linux: no .NET runtime in the prefix; nothing to precompile" >&2; return 1
+    fi
+    if [ "$(uname -m)" != x86_64 ]; then
+        echo "rhino-linux: precompiling .NET needs an x86_64 computer" >&2; return 1
+    fi
+    tool="$(find_asset rhino-precompile.py)"
+    [ -n "$tool" ] || { echo "rhino-linux: rhino-precompile.py not found" >&2; return 1; }
+    cache="${XDG_CACHE_HOME:-$HOME/.cache}/rhino-linux/crossgen2/$runtime"
+    if [ ! -x "$cache/tools/crossgen2" ]; then
+        echo "rhino-linux: downloading Microsoft's crossgen2 $runtime (about 12 MB)"
+        # downloaded inside the cache, so a stopped download leaves nothing in /tmp
+        mkdir -p "$(dirname "$cache")"
+        rm -rf "$(dirname "$cache")"/.download-*
+        tmp="$(mktemp -d "$(dirname "$cache")/.download-XXXXXX")"
+        # the package is checked against the SHA-512 NuGet publishes for it
+        if ! python3 - "$runtime" "$tmp" <<'PY'
+import base64, hashlib, json, sys, urllib.request, zipfile
+version, tmp = sys.argv[1], sys.argv[2]
+pkg_id = "microsoft.netcore.app.crossgen2.linux-x64"
+def get(url):
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read()
+reg = json.loads(get(f"https://api.nuget.org/v3/registration5-semver1/{pkg_id}/{version}.json"))
+entry = json.loads(get(reg["catalogEntry"]))
+data = get(f"https://api.nuget.org/v3-flatcontainer/{pkg_id}/{version}/{pkg_id}.{version}.nupkg")
+if entry.get("packageHashAlgorithm") != "SHA512" or \
+        base64.b64encode(hashlib.sha512(data).digest()).decode() != entry.get("packageHash"):
+    sys.exit("crossgen2: checksum mismatch")
+open(f"{tmp}/crossgen2.nupkg", "wb").write(data)
+zipfile.ZipFile(f"{tmp}/crossgen2.nupkg").extractall(f"{tmp}/pkg")
+PY
+        then
+            rm -rf "$tmp"
+            echo "rhino-linux: could not download crossgen2 $runtime" >&2; return 1
+        fi
+        if [ ! -f "$tmp/pkg/tools/crossgen2" ]; then
+            rm -rf "$tmp"; echo "rhino-linux: crossgen2 $runtime package has no crossgen2" >&2; return 1
+        fi
+        mkdir -p "$(dirname "$cache")"; rm -rf "$cache"
+        mv "$tmp/pkg" "$cache"; rm -rf "$tmp"
+        chmod +x "$cache/tools/crossgen2"
+    fi
+    echo "rhino-linux: precompiling Rhino $major's .NET code for .NET $runtime"
+    python3 "$tool" --prefix "$prefix" --version "$major" --rhino-dir "$RHINO_NAME" --runtime "$runtime" \
+        --crossgen2 "$cache/tools/crossgen2"
+}
+
+# --prepare: .NET first (no Rhino running), then Rhino once with the warm-up script.
+if [ -n "$PREPARE" ]; then
+    for pid in $(pgrep -x Rhino.exe); do
+        if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$WINEPREFIX"; then
+            echo "rhino-linux: Rhino $RHINO_MAJOR is running; close it, then prepare again" >&2
+            exit 1
+        fi
+    done
+    # the prefix update's wineserver, before files change; something else still running
+    # in the prefix (an installer, winecfg) must not hold this up for good
+    if ! timeout 60 "$WINESERVER_BIN" -w 2>/dev/null; then
+        echo "rhino-linux: something still runs in Rhino $RHINO_MAJOR's prefix; close it (or Rhino is stuck in the app), then prepare again" >&2
+        exit 1
+    fi
+    prep_status=0
+    if [[ " $PREPARE " == *" dotnet "* ]]; then
+        if [ "$RHINO_MAJOR" = 7 ]; then
+            echo "rhino-linux: Rhino 7's installer already precompiles its .NET code (NGen)"
+        else
+            rhino_precompile_dotnet "$WINEPREFIX" "$RHINO_MAJOR" || prep_status=1
+        fi
+    fi
+    if [[ " $PREPARE " == *" shaders "* ]]; then
+        warm="$(find_asset rhino-warmup.py)"
+        done_file="$WINEPREFIX/drive_c/users/Public/rhino-linux-warmup.done"
+        if [ -z "$warm" ]; then
+            echo "rhino-linux: rhino-warmup.py not found" >&2; prep_status=1
+        else
+            cp -f "$warm" "$WINEPREFIX/drive_c/users/Public/rhino-linux-warmup.py"
+            rm -f "$done_file"
+            case "$RHINO_MAJOR" in
+                9) RHINO_RUNSCRIPT='_-ScriptEditor _Run C:\users\Public\rhino-linux-warmup.py' ;;
+                *) RHINO_RUNSCRIPT='_-RunPythonScript C:\users\Public\rhino-linux-warmup.py' ;;
+            esac
+            echo "rhino-linux: Rhino $RHINO_MAJOR opens, draws each display mode once and closes;"
+            echo "rhino-linux: sign in if it asks"
+            ( cd "$RHINO_DIR" && rhino_run_with_script "$RHINO_RUNSCRIPT" "${args[@]}" ) || true
+            if [ -f "$done_file" ]; then
+                echo "rhino-linux: shaders compiled:"; sed 's/^/  /' "$done_file"
+            else
+                echo "rhino-linux: the warm-up did not finish (Rhino closed before it ran)" >&2; prep_status=1
+            fi
+            rm -f "$WINEPREFIX/drive_c/users/Public/rhino-linux-warmup.py"
+        fi
+    fi
+    exit $prep_status
+fi
+
 cd "$RHINO_DIR"
+# RHINO_RUNSCRIPT="<Rhino command macro>": run it once Rhino has started (the shader
+# warm-up uses it). Rhino reads /runscript="..." from its raw command line, and Wine
+# quotes an argument with spaces in a way Rhino doesn't parse, so a batch file passes it.
+if [ -n "${RHINO_RUNSCRIPT:-}" ]; then
+    rhino_write_start_bat "$RHINO_RUNSCRIPT" "${args[@]}"
+    exec "$WINE_BIN" cmd /c 'C:\users\Public\rhino-linux-start.bat'
+fi
 exec "$WINE_BIN" "C:\\Program Files\\$RHINO_NAME\\System\\Rhino.exe" "${args[@]}"

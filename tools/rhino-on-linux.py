@@ -6,11 +6,14 @@ the same thing.
 
 Requires: Python 3, PyGObject, GTK 4, libadwaita 1.5+.
 """
+import glob
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -50,6 +53,10 @@ MILESTONES = [
     # install.sh's step 4 comes before it launches the Rhino installer
     (re.compile(r"\[Step 4/4\]"), 0.60, "Checking the installation"),
     (re.compile(r"Launching Rhino Installer"), 0.62, "Installing Rhino — this takes a few minutes"),
+    # rhino-linux --prepare
+    (re.compile(r"downloading Microsoft's crossgen2"), 0.05, "Downloading Microsoft's .NET compiler"),
+    (re.compile(r"precompiling Rhino \d's \.NET"), 0.10, "Precompiling Rhino's .NET code"),
+    (re.compile(r"opens, draws each display mode"), 0.50, "Compiling shaders: Rhino opens and closes by itself"),
 ]
 
 
@@ -150,6 +157,23 @@ def prefix_for(version):
     if IN_FLATPAK:
         return os.path.join(DATA_HOME, f"prefix-rhino{version}")
     return os.path.join(HOME, f".wine-rhino{version}")
+
+
+def shaders_pending(versions):
+    """Versions whose shaders weren't compiled ahead (rhino-linux --prepare leaves
+    rhino-linux-warmup.done) but that have run once, so they are signed in: Rhino
+    writes its settings file when it closes."""
+    if read_config().get("RHINO_PREPARE_ASK") == "0":
+        return []
+    pending = []
+    for v in versions:
+        drive_c = os.path.join(prefix_for(v), "drive_c")
+        if os.path.exists(os.path.join(drive_c, "users/Public/rhino-linux-warmup.done")):
+            continue
+        if glob.glob(os.path.join(drive_c, f"users/*/AppData/Roaming/McNeel/Rhinoceros/{v}.0/settings/"
+                                           "settings-Scheme__Default.xml")):
+            pending.append(v)
+    return pending
 
 
 def installed_versions():
@@ -410,6 +434,7 @@ class Window(Adw.ApplicationWindow):
         self.tool_version = None
         self.log_lines = []
         self.proc = None
+        self.cancelled = False
         self.exit_status = 0
 
         self.toasts = Adw.ToastOverlay()
@@ -607,12 +632,53 @@ class Window(Adw.ApplicationWindow):
         log_scroll.add_css_class("card")
         expander = Gtk.Expander(label="Details", child=log_scroll, expanded=self.expert)
         box.append(expander)
+        self.cancel_btn = Gtk.Button(label="Cancel", halign=Gtk.Align.CENTER)
+        self.cancel_btn.add_css_class("pill")
+        self.cancel_btn.connect("clicked", self.on_cancel)
+        box.append(self.cancel_btn)
         page = self.page(title, box, "progress")
         page.set_can_pop(False)
         return page
 
+    def on_cancel(self, *_):
+        """Stop the running step: it runs in a session of its own (setsid), so its
+        whole process group goes, Wine processes it started included."""
+        if self.proc is None:
+            return
+        self.cancelled = True
+        self.cancel_btn.set_sensitive(False)
+        self.step_label.set_label("Stopping…")
+        pid = self.proc.get_identifier()
+        if not pid:
+            return
+        sid = int(pid)
+
+        def kill(sig):
+            # the whole session: timeout(1) puts what it runs (winetricks, an
+            # installer) in a process group of its own, which killpg would miss
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/stat") as f:
+                        fields = f.read().rsplit(")", 1)[1].split()
+                    if int(fields[3]) == sid:
+                        os.kill(int(entry), sig)
+                except (OSError, IndexError, ValueError):
+                    pass
+            return False
+        kill(signal.SIGTERM)
+        GLib.timeout_add_seconds(5, kill, signal.SIGKILL)
+
     def run_script(self, title, argv, on_done):
+        if self.proc is not None:  # a double click, or a second step while one runs
+            self.toast("Wait until this step finishes, or click Cancel")
+            return
         self.log_lines = []
+        self.cancelled = False
+        # its own session and process group, so Cancel can stop all of it
+        if shutil.which("setsid"):
+            argv = ["setsid"] + list(argv)
         self.nav.push(self.progress_page(title))
         env = dict(os.environ)
         env.pop("WINEDLLOVERRIDES", None)
@@ -682,6 +748,11 @@ class Window(Adw.ApplicationWindow):
         self.proc = None
         self.spinner.set_visible(False)
         self.bar.set_fraction(1.0 if ok else self.bar.get_fraction())
+        if self.cancelled:
+            self.cancelled = False
+            self.nav.replace([self.home_page()] if rhino_installed() else [self.welcome_page()])
+            self.toast("Stopped. Nothing you had is lost; you can start it again.")
+            return
         on_done(ok, detail)
 
     def start_install(self):
@@ -692,16 +763,65 @@ class Window(Adw.ApplicationWindow):
     def install_done(self, ok, detail):
         v = self.install_version
         if ok and v in installed_versions():
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
-            box.append(Adw.StatusPage(icon_name="object-select-symbolic", title=f"{rhino_name(v)} is ready",
-                                      description="You'll also find Rhino in your applications menu. "
-                                                  "The first start asks you to sign in with your Rhino account."))
-            open_btn = self.pill(f"Open {rhino_name(v)}")
-            open_btn.connect("clicked", lambda *_: self.on_open_rhino(v))
-            box.append(open_btn)
-            self.nav.replace([self.home_page(), self.page("Done", box, "done")])
+            if v == "7":  # its installer precompiles .NET itself
+                self.show_ready(v)
+                return
+            # .NET code is precompiled now: no Rhino window, no sign-in. The shaders need
+            # Rhino running, which needs it licensed: the home page offers them after the
+            # first sign-in (shaders_pending).
+            self.run_script(f"Precompiling {rhino_name(v)}'s .NET code",
+                            [launcher(), "--version", v, "--prepare=dotnet"],
+                            lambda _ok, _detail: self.show_ready(v))
         else:
             self.show_failure("The installation did not finish", detail)
+
+    def ask_prepare(self, versions, then):
+        """Offer rhino-linux --prepare: shaders (and .NET for Rhino 8 and 9) compiled
+        now, so the first draw in each display mode doesn't stall Rhino."""
+        all_names = [rhino_name(v) for v in versions]
+        names = all_names[0] if len(all_names) == 1 else ", ".join(all_names[:-1]) + " and " + all_names[-1]
+        does = ("opens once by itself, draws each display mode and closes" if len(versions) == 1 else
+                "each open once by themselves, draw each display mode and close")
+        body = f"{names} {does}, so your graphics driver compiles its shaders now instead of while you work. "
+        if any(v != "7" for v in versions):
+            body += ("Rhino's .NET code is precompiled too (Microsoft's compiler is downloaded once, "
+                     "about 12 MB). ")
+        body += "This takes a few minutes. If Rhino asks you to sign in, sign in."
+        dialog = Adw.AlertDialog(heading="Prepare Rhino for a smooth start?", body=body)
+        dialog.add_response("skip", "Not now")
+        dialog.add_response("prepare", "Prepare")
+        dialog.set_response_appearance("prepare", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("prepare")
+        dialog.set_close_response("skip")
+
+        def answered(_dlg, response):
+            if response != "prepare":
+                then()
+                return
+            script = ('st=0; for v in "$@"; do "$0" --version "$v" --prepare || st=1; done; exit $st')
+            self.run_script(f"Preparing {names}", ["sh", "-c", script, launcher(), *versions],
+                            lambda ok, detail: self.prepare_done(ok, then))
+        dialog.connect("response", answered)
+        dialog.present(self)
+
+    def prepare_done(self, ok, then):
+        then()
+        self.toast("Rhino is prepared" if ok else "Preparing didn't finish; Rhino works as before")
+
+    def on_prepare(self, *_):
+        self.ask_prepare(installed_versions(), lambda: self.nav.replace([self.home_page()]))
+
+    def show_ready(self, v):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        box.append(Adw.StatusPage(icon_name="object-select-symbolic", title=f"{rhino_name(v)} is ready",
+                                  description="You'll also find Rhino in your applications menu. "
+                                              "The first start asks you to sign in with your Rhino account. "
+                                              "After that, this app offers to compile Rhino's shaders, so it "
+                                              "doesn't pause the first time you use a display mode."))
+        open_btn = self.pill(f"Open {rhino_name(v)}")
+        open_btn.connect("clicked", lambda *_: self.on_open_rhino(v))
+        box.append(open_btn)
+        self.nav.replace([self.home_page(), self.page("Done", box, "done")])
 
     def show_failure(self, title, detail):
         dialog = Adw.AlertDialog(heading=title,
@@ -731,12 +851,17 @@ class Window(Adw.ApplicationWindow):
             box.append(app_header("Rhino on Linux", f"{len(versions)} versions of Rhino are installed."))
         if runtime_outdated():
             box.append(self.runtime_update_group())
+        pending = shaders_pending(versions)
+        if pending:
+            box.append(self.shaders_group(pending))
         box.append(self.versions_group(versions))
 
         gpus = [name for kind, name in graphics_cards() if kind == "gpu"]
         if len(gpus) > 1:
             box.append(self.graphics_group(gpus))
         box.append(self.opengl_group())
+        box.append(self.webview_group())
+        box.append(self.wpf_group())
         amd_gpu = amd_render_gpu(versions)
         if amd_gpu:
             box.append(self.amd_render_group(*amd_gpu))
@@ -761,6 +886,8 @@ class Window(Adw.ApplicationWindow):
         group = Adw.PreferencesGroup(title="Maintenance")
         for title, subtitle, icon, cb in (
             ("Check for updates", "Get the newest fixes for Rhino on Linux", "software-update-available-symbolic", self.on_update),
+            ("Prepare for a smooth start", "Compile shaders and .NET code now instead of while you work, "
+             "for example after a graphics driver update", "media-playback-start-symbolic", self.on_prepare),
             ("Repair", "Restore the settings Rhino needs, keeping your files and sign-in", "applications-engineering-symbolic", self.on_repair),
             ("Rhino is stuck", "Close every part of Rhino that is still running", "process-stop-symbolic", self.on_stop),
             ("Uninstall", "Remove Rhino and everything this app installed", "user-trash-symbolic", self.on_uninstall),
@@ -774,6 +901,30 @@ class Window(Adw.ApplicationWindow):
         if self.expert:
             box.append(self.expert_group())
         return self.page("Rhino on Linux", box, "home")
+
+    def shaders_group(self, versions):
+        """Rhino has been used (so it is signed in) but its shaders weren't compiled ahead."""
+        group = Adw.PreferencesGroup()
+        names = " and ".join(rhino_name(v) for v in versions)
+        row = Adw.ActionRow(title="Prepare for a smooth start",
+                            subtitle=f"{names} can compile its shaders now, so it doesn't pause the first "
+                                     "time you use a display mode")
+        row.add_prefix(Gtk.Image(icon_name="media-playback-start-symbolic"))
+        button = Gtk.Button(label="Prepare", valign=Gtk.Align.CENTER)
+        button.add_css_class("suggested-action")
+        button.connect("clicked", lambda *_: self.ask_prepare(versions, lambda: self.nav.replace([self.home_page()])))
+        row.add_suffix(button)
+        hide = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Don't ask again")
+        hide.add_css_class("flat")
+
+        def dismiss(*_):
+            write_config("RHINO_PREPARE_ASK", "0")
+            self.nav.replace([self.home_page()])
+            self.toast("You'll find it under Maintenance")
+        hide.connect("clicked", dismiss)
+        row.add_suffix(hide)
+        group.add(row)
+        return group
 
     def runtime_update_group(self):
         """After the app was updated: the Wine runtime it comes with isn't installed yet."""
@@ -825,6 +976,51 @@ class Window(Adw.ApplicationWindow):
             combo.set_subtitle(subtitle)
             write_config("RHINO_GL", key)
             self.toast(f"Rhino uses {'Zink' if key else 'the native driver'} from its next start")
+        row.connect("notify::selected", changed)
+        group.add(row)
+        return group
+
+    def webview_group(self):
+        """The browser behind Rhino 8 and 9's web panels (RHINO_WEBVIEW, which rhino-linux
+        reads): WebView2-Linux, or Microsoft's Edge WebView2 in the prefix."""
+        group = Adw.PreferencesGroup(title="Web panels",
+                                     description="Rhino 8 and 9 show the Script Editor, some panels and the "
+                                                 "Rhino account sign-in in an embedded browser.")
+        choices = [("", "WebView2-Linux", "A Linux Chromium that Wine embeds in Rhino's windows"),
+                   ("edge", "Microsoft Edge WebView2", "Microsoft's WebView2 runtime, running in Wine")]
+        row = Adw.ComboRow(title="Browser", model=Gtk.StringList.new([c[1] for c in choices]))
+        index = 1 if read_config().get("RHINO_WEBVIEW") == "edge" else 0
+        row.set_selected(index)
+        row.set_subtitle(choices[index][2])
+
+        def changed(combo, _param):
+            key, name, subtitle = choices[combo.get_selected()]
+            combo.set_subtitle(subtitle)
+            write_config("RHINO_WEBVIEW", key)
+            self.toast(f"Rhino uses {name} from its next start")
+        row.connect("notify::selected", changed)
+        group.add(row)
+        return group
+
+    def wpf_group(self):
+        """How Rhino's WPF panels and dialogs draw (RHINO_WPF, which rhino-linux reads):
+        on the GPU, or in software when the GPU draws them wrong."""
+        group = Adw.PreferencesGroup(title="Panels and dialogs",
+                                     description="Rhino 8 and 9's WPF panels and dialogs draw with Direct3D on the GPU. "
+                                                 "Switch to software if they flicker, stay black or crash Rhino. "
+                                                 "Rhino 7 always draws them in software.")
+        choices = [("", "GPU", "Direct3D on your graphics card"),
+                   ("software", "Software", "Drawn by the CPU: slower, but independent of the GPU")]
+        row = Adw.ComboRow(title="Drawing", model=Gtk.StringList.new([c[1] for c in choices]))
+        index = 1 if read_config().get("RHINO_WPF") == "software" else 0
+        row.set_selected(index)
+        row.set_subtitle(choices[index][2])
+
+        def changed(combo, _param):
+            key, name, subtitle = choices[combo.get_selected()]
+            combo.set_subtitle(subtitle)
+            write_config("RHINO_WPF", key)
+            self.toast(f"Panels and dialogs draw with {'software' if key else 'the GPU'} from Rhino's next start")
         row.connect("notify::selected", changed)
         group.add(row)
         return group
@@ -1088,8 +1284,7 @@ class Window(Adw.ApplicationWindow):
 
             def chosen(dlg, res):
                 if dlg.choose_finish(res) == "close":
-                    self.on_stop()
-                    self.install_plugin(path, version)
+                    self.on_stop(then=lambda: self.install_plugin(path, version), version=version)
             dialog.choose(self, None, chosen)
         else:
             self.show_failure("The plug-in was not installed", detail)
@@ -1208,8 +1403,17 @@ class Window(Adw.ApplicationWindow):
 
         def download():
             os.makedirs(os.path.dirname(path), exist_ok=True)
+            # the release publishes the bundle's SHA-256 next to it
+            with urllib.request.urlopen(url + ".sha256", timeout=60) as response:
+                expected = response.read().decode().split()[0].lower()
+            digest = hashlib.sha256()
             with urllib.request.urlopen(url, timeout=60) as response, open(path + ".part", "wb") as f:
-                shutil.copyfileobj(response, f)
+                while chunk := response.read(1 << 20):
+                    digest.update(chunk)
+                    f.write(chunk)
+            if digest.hexdigest() != expected:
+                os.unlink(path + ".part")
+                raise RuntimeError("the download doesn't match its published checksum; try again later")
             os.replace(path + ".part", path)
 
         def downloaded(_result, error):
@@ -1230,10 +1434,20 @@ class Window(Adw.ApplicationWindow):
     def repair(self, versions):
         """deploy-rhino.sh for each version in turn."""
         deploy = os.path.join(REPO_DIR, "tools/deploy-rhino.sh")
-        # paths as arguments, never pasted into the script: a prefix may hold " or $
-        script = ('deploy=$1 wine=$2; shift 2; while [ $# -gt 0 ]; do '
-                  '"$deploy" --prefix "$1" --wine "$wine" --version "$2" || exit; shift 2; done')
-        argv = ["bash", "-c", script, "bash", deploy, wine_path()]
+        precompile = os.path.join(REPO_DIR, "tools/rhino-precompile.py")
+        # paths as arguments, never pasted into the script: a prefix may hold " or $.
+        # Repair also puts back Rhino's own .NET assemblies if they were precompiled
+        # (Prepare for a smooth start precompiles them again).
+        # The busy check comes before the undo, which swaps Rhino's assemblies; a failed
+        # undo still lets the rest of the repair run, then the repair reports a failure.
+        script = ('deploy=$1 wine=$2 precompile=$3; . "$4"; shift 4; rc=0; while [ $# -gt 0 ]; do '
+                  'if [ -d "$1/drive_c" ] && rhino_prefix_busy "$1" "$wine"; then '
+                  'echo "Rhino is running in $1. Save your work, close Rhino, then try again." >&2; exit 3; fi; '
+                  'if [ "$2" != 7 ] && [ -d "$1/drive_c" ]; then '
+                  'python3 "$precompile" --prefix "$1" --version "$2" --undo || rc=1; fi; '
+                  '"$deploy" --prefix "$1" --wine "$wine" --version "$2" || exit; shift 2; done; exit $rc')
+        argv = ["bash", "-c", script, "bash", deploy, wine_path(), precompile,
+                os.path.join(REPO_DIR, "tools", "rhino-versions.sh")]
         for v in versions:
             argv += [prefix_for(v), v]
         names = " and ".join(rhino_name(v) for v in versions) or "Rhino"
@@ -1250,13 +1464,25 @@ class Window(Adw.ApplicationWindow):
         else:
             self.show_failure("That did not work", detail)
 
-    def on_stop(self, *_):
+    def on_stop(self, *_, then=None, version=None):
+        """rhino-linux --stop (one version's Rhino, or all); then() once it is closed."""
+        argv = [launcher(), "--stop"] + (["--version", version] if version else [])
+
         # in a thread: stopping can take up to a minute, and the window must not freeze
         def stop():
-            subprocess.run([launcher(), "--stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            return subprocess.run(argv, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=90).returncode
 
-        def done(_result, error):
-            self.toast("Rhino was closed" if error is None else "Rhino is not running")
+        def done(rc, error):
+            if error is not None or rc:
+                self.show_failure("Rhino could not be closed",
+                                  "Close Rhino from its own window, then try again." +
+                                  (f"\n\n{error}" if error is not None else ""))
+                return
+            if then:
+                then()
+            else:
+                self.toast("Rhino is closed")
         in_thread(stop, done)
 
     def uninstall_targets(self, version=None):
@@ -1339,10 +1565,17 @@ class Window(Adw.ApplicationWindow):
         def chosen(dlg, res):
             if dlg.choose_finish(res) != "remove":
                 return
-            self.on_stop()
-            self.remove_targets(targets)
-            self.show_start()
-            self.toast(f"{what} was uninstalled")
+
+            def removed(_result, error):
+                self.show_start()
+                if error is None:
+                    self.toast(f"{what} was uninstalled")
+                else:
+                    self.show_failure(f"{what} was not fully uninstalled", str(error))
+            # Rhino closed first, then the files go, off the window's thread (many GB)
+            self.on_stop(then=lambda: (self.toast(f"Removing {what}…"),
+                                       in_thread(lambda: self.remove_targets(targets), removed)),
+                         version=version)
         dialog.choose(self, None, chosen)
 
     @staticmethod
@@ -1429,7 +1662,7 @@ class Window(Adw.ApplicationWindow):
 
     def do_close_request(self):
         if self.proc is not None:
-            self.toast("Please wait until this step finishes")
+            self.toast("Wait until this step finishes, or click Cancel")
             return True
         return False
 

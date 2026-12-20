@@ -48,8 +48,8 @@ RHINO_INSTALLER=""
 RUN_RHINO=0
 WINE_INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/wine-rhino"
 WINE_SOURCE_TAG="wine-12.0-rc1"
-WINE_RELEASE_URL="https://github.com/Jabern/rhino-linux/releases/download/v1.5.22/wine-rhino-12.0-rc1-x86_64.tar.xz"
-WINE_RELEASE_SHA256="2bbde3cf883b7d9cac06961d8d67be762e4f35a94b0be9086f3eb60e4ea3e093"
+WINE_RELEASE_URL="https://github.com/Jabern/rhino-linux/releases/download/v1.5.37/wine-rhino-12.0-rc1-x86_64.tar.xz"
+WINE_RELEASE_SHA256="cfce45ceeb3ed0b5057d34dbf43aa1c9c5dcad12a022b147c111a8f3d7d1ed54"
 
 # Rhino versions and their prefixes (rhino_prefix_for, find_rhino_dir, ...)
 # shellcheck source=tools/rhino-versions.sh
@@ -209,6 +209,7 @@ case "$RHINO_VERSION" in
     ""|7|8|9) ;;
     *) echo -e "${RED}Error: unknown Rhino version '$RHINO_VERSION' (7, 8 or 9)${NC}" >&2; exit 1 ;;
 esac
+EXPLICIT_PREFIX="$TARGET_PREFIX"
 if [ -z "$TARGET_PREFIX" ]; then
     if [ -n "$RHINO_VERSION" ]; then
         TARGET_PREFIX="$(rhino_prefix_for "$RHINO_VERSION")"
@@ -311,6 +312,16 @@ WINESERVER_BIN=""
 # extracted from, or "local-build" for --build-wine. An older or unmarked runtime is
 # replaced by the current release; a local build is kept.
 RUNTIME_STAMP="$WINE_INSTALL_DIR/.rhino-linux-runtime"
+# Any installed Rhino running, asked through each prefix's wineserver: unlike pgrep,
+# this also sees a Rhino started from another Flatpak instance (own PID namespace).
+rhino_running_anywhere() {
+    local v
+    for v in $(rhino_installed_versions); do
+        rhino_prefix_busy "$(rhino_prefix_for "$v")" "$WINE_INSTALL_DIR/bin/wine" && return 0
+    done
+    return 1
+}
+
 runtime_is_current() {
     local stamp
     stamp="$(cat "$RUNTIME_STAMP" 2>/dev/null || true)"
@@ -401,10 +412,23 @@ download_prebuilt_wine() {
         mv -f "$temp_tarball" "$tarball"
     fi
 
+    # A Rhino that runs on this Wine would lose it underneath, with its unsaved work
+    if rhino_running_anywhere; then
+        return 2
+    fi
     echo -e "Extracting Wine runtime to ${CYAN}$WINE_INSTALL_DIR${NC}..."
-    rm -rf "$WINE_INSTALL_DIR"
-    mkdir -p "$WINE_INSTALL_DIR"
-    tar -xf "$tarball" -C "$WINE_INSTALL_DIR"
+    # unpacked beside it and swapped in, so a stop or a full disk leaves the old one
+    rm -rf "$WINE_INSTALL_DIR.new"
+    mkdir -p "$WINE_INSTALL_DIR.new"
+    if ! tar -xf "$tarball" -C "$WINE_INSTALL_DIR.new"; then
+        rm -rf "$WINE_INSTALL_DIR.new"
+        echo -e "${RED}Error: could not unpack the Wine runtime (disk full?)${NC}" >&2
+        return 1
+    fi
+    rm -rf "$WINE_INSTALL_DIR.old"
+    if [ -e "$WINE_INSTALL_DIR" ]; then mv "$WINE_INSTALL_DIR" "$WINE_INSTALL_DIR.old"; fi
+    mv "$WINE_INSTALL_DIR.new" "$WINE_INSTALL_DIR"
+    rm -rf "$WINE_INSTALL_DIR.old"
     echo "$WINE_RELEASE_SHA256" > "$RUNTIME_STAMP"
 
     WINE_BIN="$WINE_INSTALL_DIR/bin/wine"
@@ -531,7 +555,11 @@ elif [ -z "$WINE_BIN" ]; then
     else
         # Compiling Wine needs dozens of development packages and about an hour,
         # so a failed download stops here instead of starting a source build.
-        if ! download_prebuilt_wine; then
+        rc=0; download_prebuilt_wine || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            echo -e "${RED}Rhino is running. Save your work, close Rhino, then update again.${NC}" >&2
+            exit 1
+        elif [ "$rc" -ne 0 ]; then
             echo -e "${RED}Could not download the Wine runtime.${NC}" >&2
             echo "Check your internet connection and run the installer again; finished steps are kept." >&2
             echo "(Experts can build Wine from source instead with: ./install.sh --build-wine)" >&2
@@ -550,15 +578,28 @@ export WINE="$WINE_BIN"
 export WINEPREFIX="$TARGET_PREFIX"
 export RHINO_PREFIX="$TARGET_PREFIX"
 
-# Run deployment script
-deploy_cmd=("$REPO_DIR/tools/deploy-rhino.sh" --prefix "$TARGET_PREFIX" --wine "$WINE_BIN")
-if [ -n "$RHINO_VERSION" ]; then
-    deploy_cmd+=(--version "$RHINO_VERSION")
+# Run deployment script. An update (no version, installer or prefix given) sets up
+# every installed Rhino in its own prefix, not a new shared one.
+update_versions=""
+if [ -z "$RHINO_VERSION" ] && [ -z "$RHINO_INSTALLER" ] && [ -z "$EXPLICIT_PREFIX" ]; then
+    update_versions="$(rhino_installed_versions | tr '\n' ' ')"
 fi
-if [ -n "$CUSTOM_DXVK_DIR" ]; then
-    deploy_cmd+=(--dxvk-dir "$CUSTOM_DXVK_DIR")
+deploy_one() {   # deploy_one PREFIX [VERSION]
+    local cmd=("$REPO_DIR/tools/deploy-rhino.sh" --prefix "$1" --wine "$WINE_BIN")
+    if [ -n "${2:-}" ]; then cmd+=(--version "$2"); fi
+    if [ -n "$CUSTOM_DXVK_DIR" ]; then cmd+=(--dxvk-dir "$CUSTOM_DXVK_DIR"); fi
+    "${cmd[@]}"
+}
+if [ -n "${update_versions// /}" ]; then
+    for v in $update_versions; do
+        echo -e "Setting up ${BOLD}Rhino $v${NC} in $(rhino_prefix_for "$v")"
+        deploy_one "$(rhino_prefix_for "$v")" "$v"
+    done
+    TARGET_PREFIX="$(rhino_prefix_for "${update_versions%% *}")"
+    export WINEPREFIX="$TARGET_PREFIX" RHINO_PREFIX="$TARGET_PREFIX"
+else
+    deploy_one "$TARGET_PREFIX" "$RHINO_VERSION"
 fi
-"${deploy_cmd[@]}"
 
 # ------------------------------------------------------------------------------
 # Application Installation (Optional)
@@ -591,7 +632,7 @@ if [ -n "$RHINO_INSTALLER" ]; then
         done
         timeout 10 "$WINESERVER_BIN" -w 2>/dev/null || true
         # Re-run deployment script to patch greeting & configs
-        "${deploy_cmd[@]}"
+        deploy_one "$TARGET_PREFIX" "$RHINO_VERSION"
         # End the Edge Update service that WebView2's installer starts, and what it runs
         # from its folder: it never exits (deploy-rhino.sh only keeps it from starting
         # again), and it kept this setup's wineserver alive. In the Flatpak, Rhino started

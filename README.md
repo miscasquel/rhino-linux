@@ -82,6 +82,7 @@ rhino-linux                 # the newest installed Rhino
 rhino-linux model.3dm       # open a model
 rhino-linux --version 8     # a given version (rhino-7, rhino-8, rhino-9 do the same)
 rhino-linux --stop          # close every Rhino that is running
+rhino-linux --version 9 --prepare   # compile shaders and .NET code ahead (see below)
 ```
 
 With the Flatpak, the same commands are
@@ -106,6 +107,8 @@ starting Rhino from a terminal, for example `RHINO_SCALE=150 rhino-linux`.
 | **Windows colors** | **Dark** makes the menus, message boxes and file dialogs dark too, to go with Rhino's dark mode (Tools › Options › Appearance › Colors: Dark) | `RHINO_COLORS=dark` |
 | **Graphics card** | with several graphics cards, the one Rhino draws with (it can hang at its start screen on the wrong one) | `RHINO_GPU=4080` (part of its name) |
 | **OpenGL** | your driver's own OpenGL, or [Zink](https://docs.mesa3d.org/drivers/zink.html) (Mesa's OpenGL on Vulkan) for the viewports of Rhino 7 and 8 | `RHINO_GL=zink` |
+| **Web panels** | the browser behind Rhino 8 and 9's Script Editor, web panels and account sign-in: [WebView2-Linux](https://github.com/Jabern/WebView2-Linux) (a Linux Chromium embedded by Wine, the default), or Microsoft's Edge WebView2 running in Wine | `RHINO_WEBVIEW=edge` |
+| **Panels and dialogs** | Rhino's WPF panels and dialogs on the GPU (the default), or drawn in software if they flicker, stay black or crash Rhino | `RHINO_WPF=software` |
 
 With **Dark** Windows colors, the file names and tabs of Rhino's start screen are
 hard to read: Rhino draws that window white and its text in the Windows colors,
@@ -188,6 +191,14 @@ too. The Flatpak keeps Rhino and its Windows environments in
   sign-in.
 - **Rhino hangs at its start screen** on a computer with several graphics cards:
   choose the card your monitor is connected to under **Graphics card**.
+- **Rhino pauses the first time it draws a display mode or a new kind of object**,
+  for example after installing Rhino or updating the graphics driver: the driver is
+  compiling shaders, once. **Prepare for a smooth start** in the app, or
+  `rhino-linux --version N --prepare`, has Rhino open by itself, draw each display
+  mode and close, so this happens ahead. Rhino must be signed in for that, so the app
+  offers it on its home page once you've used Rhino. For Rhino 8 and 9 it also
+  precompiles Rhino's .NET code with Microsoft's crossgen2 (downloaded once, about
+  12 MB): the app does that right after installing Rhino; `--prepare=shaders` skips it.
 - **Rhino is stuck or won't open again**: **Close Rhino** in the app, or
   `rhino-linux --stop`.
 - **Cloud Zoo sign-in doesn't come back to Rhino**: start Rhino with
@@ -248,15 +259,17 @@ Then pick the GPU under **Tools › Options › Rhino Render**, in **Device sett
 ## What the patches do
 
 Stock Wine crashes, shows blank panels or misplaces windows with Rhino. This
-project keeps 30 patches for Wine 12.0-rc1 (in [`patches/`](patches)), one per
+project keeps 37 patches for Wine 12.0-rc1 (in [`patches/`](patches)), one per
 feature they fix:
 
 - **Stability and speed**: `std::system_error`, a Vulkan
   acquire that can't freeze Rhino, faster start (Rhino 8 ready in about 6 s
   instead of 12.6 s), Rhino 7's Technical display mode (its first frame in 54 s
-  instead of 6 minutes).
+  instead of 6 minutes), Rhino 9 opening models stored in the prefix, WPF
+  drawn on the GPU when it has more than 4 GiB, no loader-lock hangs.
 - **Cloud Zoo, licensing and the Script Editor**: WebView2 with GPU
-  DirectComposition, ECDSA sign-in keys, WMI across apartments, HTML dialogs.
+  DirectComposition, ECDSA sign-in keys, WMI across apartments, HTML dialogs,
+  Cloud Zoo licenses for plug-ins such as VisualARQ.
 - **Windows and menus**: layered and child windows, menu icons, popups, focus,
   maximizing and window placement under KWin, Mutter and Cinnamon, the command
   history, interface sizes that apply at once, material previews in the

@@ -1,6 +1,6 @@
 # Wine Patches for Rhinoceros on Linux
 
-This directory contains 30 topic patches for Wine 12.0-rc1 that make **McNeel Rhinoceros** run on Linux under X11 / Xwayland: viewports, WebView2 panels, Cloud Zoo sign-in, menus and window management. Patches that fix the same feature are kept as one patch. [docs/patches.md](../docs/patches.md) explains each patch and records which patches upstream Wine has replaced.
+This directory contains 37 topic patches for Wine 12.0-rc1 that make **McNeel Rhinoceros** run on Linux under X11 / Xwayland: viewports, WebView2 panels, Cloud Zoo sign-in, menus and window management. Patches that fix the same feature are kept as one patch. [docs/patches.md](../docs/patches.md) explains each patch and records which patches upstream Wine has replaced.
 
 ---
 
@@ -38,6 +38,13 @@ This directory contains 30 topic patches for Wine 12.0-rc1 that make **McNeel Rh
 | **29** | `29-vcomp-static-loop-wrap.patch` | `vcomp` | Count 32-bit static OpenMP loops with extreme bounds without signed overflow, in `vcomp` and its test. |
 | **30** | `30-winex11-unmanage-captionless-popups.patch` | `winex11.drv` | A window is checked again on its first show for whether the window manager should handle it: Rhino 9's autocomplete list (a WPF window that drops its caption before it is shown) opens under the command line on Niri instead of as a separate window. |
 | **31** | `31-win32u-layered-window-client-surfaces.patch` | `win32u` | Windows drawn with `UpdateLayeredWindow` keep their whole surface when they have a GL or Vulkan surface (rendered offscreen by patch 07): Rhino 9's popup toolbars and tooltips were black on Wine 12. |
+| **32** | `32-crypt32-utf16-base64-certificates.patch` | `crypt32` | `CryptQueryObject` reads certificates written as UTF-16 base64, as Windows does: Rhino loads its embedded McNeel root certificates that way to check that a plug-in is signed before it asks Cloud Zoo for the plug-in's license, so VisualARQ (and other plug-ins with Cloud Zoo licenses) stayed unlicensed. |
+| **33** | `33-ntdll-exact-name-finds-hidden-folders.patch` | `ntdll` | A lookup of the exact name finds the prefix's own folder (and `/dev`, `/proc`, `/sys`), which directory listings leave out: the shell can parse `Z:` paths into the prefix, and Rhino 9 no longer crashes when it opens a model from the prefix's `drive_c` given on the command line. |
+| **34** | `34-winex11-native-child-windows.patch` | `winex11.drv` | Child windows marked `__wine_x11_native_child` get an X window of their own that a Linux program draws into: WebView2-Linux's Chromium shows inside Rhino 8 and 9's web panels, hidden and clipped with them. From WebView2-Linux, rebased onto these patches. |
+| **35** | `35-win32u-gpu-memory-size-dword.patch` | `win32u` | The 32-bit `HardwareInformation.MemorySize` registry value is capped at 4 GiB - 1, as on Windows, instead of wrapping: an 8 GiB GPU read 0, and WPF (Rhino 8 and 9's panels and dialogs) fell back to software rendering. From Revit on Linux (its patch 54). |
+| **36** | `36-ntdll-getprocaddress-without-loader-lock.patch` | `ntdll` | `GetProcAddress` finds a plain export without waiting for the loader lock when another thread holds it, as Windows does: no deadlock between a thread in `GetProcAddress` and one holding the loader lock in its thread-detach notifications. From Revit on Linux (its patch 47). |
+| **37** | `37-ntdll-loader-lock-thread-exit.patch` | `ntdll` | A thread that exits while another thread runs thread-detach notifications no longer waits forever for the loader lock, and `GetModuleHandle` of a loaded DLL, forwarded exports, `RtlPcToFileHeader` and a `FreeLibrary` that isn't the last one don't wait for it either, as on Windows: a process no longer stays alive after its last window closes. From Revit on Linux (its patch 53). |
+| **38** | `38-winex11-child-x-windows-follow-setparent.patch` | `winex11.drv` | A child window with an X window of its own (a WebView from patch 34) keeps it when it or a window above it gets another parent: it moves to the new nearest X parent, and waits in Wine's hidden parent while the old one is destroyed. A WebView in a panel no longer goes blank when the panel is docked or floated. From WebView2-Linux (its wine-patches/0001, f2de1d2). |
 
 ---
 

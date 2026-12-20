@@ -105,6 +105,12 @@ if [ -z "$RHINO_VERSION" ] && installed_dir="$(find_rhino_dir "$TARGET_PREFIX")"
     RHINO_VERSION="$(rhino_version_of_dir "$installed_dir")"
 fi
 
+# Files and registry change under a running Rhino otherwise (repair, update)
+if [ -d "$TARGET_PREFIX/drive_c" ] && rhino_prefix_busy "$TARGET_PREFIX" "$WINE_BIN"; then
+    echo "Rhino is running in $TARGET_PREFIX. Save your work, close Rhino, then try again." >&2
+    exit 3
+fi
+
 echo "=========================================================="
 echo " Rhino Prefix Setup"
 echo "=========================================================="
@@ -238,7 +244,12 @@ if [ "$RHINO_VERSION" = 7 ]; then
             done
             wait "$dotnet_pid" || echo "      [WARN] winetricks dotnet48 exited with code $?" >&2
             # The .NET setup leaves its NGen service running; it never exits under Wine.
-            pkill -u "$(id -u)" -f 'mscorsvw|ngen\.exe' 2>/dev/null || true
+            # (only this prefix's: another Rhino 7 may be installing at the same time)
+            for pid in $(pgrep -u "$(id -u)" -f 'mscorsvw|ngen\.exe'); do
+                if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$TARGET_PREFIX"; then
+                    kill "$pid" 2>/dev/null || true
+                fi
+            done
             "$WINESERVER_BIN" -k 2>/dev/null || true
             timeout 30 "$WINESERVER_BIN" -w 2>/dev/null || true
         fi
@@ -789,7 +800,21 @@ fi
 echo "[5/6] Deploying companion assets & saving launcher configuration..."
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rhino-linux"
 mkdir -p "$DATA_DIR"
-for asset in "msedgewebview2-stub.exe" "dxvk-rhino.conf" "windows-fonts.reg" "windows-colors-dark.reg" "windows-colors-light.reg" "rhino9-256.png" "rhino9-icon.png" "rhino-versions.sh" "rhino-hip.sh"; do
+# dxvk-rhino.conf there is the one the app's Expert tools edit: replaced only while
+# it is still the copy shipped last time
+shipped="$DATA_DIR/.dxvk-rhino.conf.shipped"
+# (an install from before the marker had its copy replaced at every deploy, so without
+# a marker the copy counts as an earlier shipped one)
+if [ ! -f "$DATA_DIR/dxvk-rhino.conf" ] || [ ! -f "$shipped" ] ||
+        cmp -s "$DATA_DIR/dxvk-rhino.conf" "$shipped" ||
+        cmp -s "$DATA_DIR/dxvk-rhino.conf" "$SCRIPT_DIR/dxvk-rhino.conf"; then
+    cp -f "$SCRIPT_DIR/dxvk-rhino.conf" "$DATA_DIR/dxvk-rhino.conf"
+    cp -f "$SCRIPT_DIR/dxvk-rhino.conf" "$shipped"
+else
+    echo "      keeping your edited DXVK settings ($DATA_DIR/dxvk-rhino.conf)"
+    cp -f "$SCRIPT_DIR/dxvk-rhino.conf" "$shipped"
+fi
+for asset in "msedgewebview2-stub.exe" "windows-fonts.reg" "windows-colors-dark.reg" "windows-colors-light.reg" "rhino9-256.png" "rhino9-icon.png" "rhino-versions.sh" "rhino-hip.sh" "rhino-warmup.py" "rhino-precompile.py"; do
     if [ -f "$SCRIPT_DIR/$asset" ]; then
         cp -f "$SCRIPT_DIR/$asset" "$DATA_DIR/$asset"
     fi
@@ -807,8 +832,10 @@ echo "[6/6] Installing launcher script & desktop entries..."
 BIN_DIR="$HOME/.local/bin"
 if [ "$SKIP_DESKTOP" -eq 0 ]; then
     mkdir -p "$BIN_DIR"
-    cp -f "$SCRIPT_DIR/rhino-linux" "$BIN_DIR/rhino-linux"
-    chmod +x "$BIN_DIR/rhino-linux"
+    # a new file put in place, never rewritten: a launcher still running reads its script as it goes
+    cp -f "$SCRIPT_DIR/rhino-linux" "$BIN_DIR/.rhino-linux.new"
+    chmod +x "$BIN_DIR/.rhino-linux.new"
+    mv -f "$BIN_DIR/.rhino-linux.new" "$BIN_DIR/rhino-linux"
     # rhino-7 and rhino-8 open that version (the launcher reads its own name)
     ln -sf rhino-linux "$BIN_DIR/rhino-7"
     ln -sf rhino-linux "$BIN_DIR/rhino-8"
