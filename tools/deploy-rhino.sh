@@ -470,12 +470,16 @@ Windows Registry Editor Version 5.00
 ; system's wine, not ours (and outside the Flatpak); rhino-linux has its own entries.
 "winemenubuilder.exe"=""
 
-; Rhino executable: native DXVK for viewport acceleration
+; Rhino executable: DXVK for the D3D11 viewport pipeline, Wine's builtin d3d9
+; for WPF. DXVK's d3d9 loses WPF swap chains when a window is minimised,
+; resized or maximised (white window, e.g. Octopus): DXVK 2.4 fails to recreate
+; the swap chain, and DXVK 3.2.x crashes Rhino 9 at startup with WPF hardware
+; rendering.
 [HKEY_CURRENT_USER\Software\Wine\AppDefaults\Rhino.exe\DllOverrides]
 "d3d11"="native"
 "dxgi"="native"
 "d3d10core"="native"
-"d3d9"="native"
+"d3d9"="builtin"
 "d3dcompiler_47"="native,builtin"
 "vcomp140"="builtin"
 
