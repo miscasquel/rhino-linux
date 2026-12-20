@@ -358,10 +358,65 @@ deploy_dxvk_from_dir() {
     return 1
 }
 
+verify_sha256() {
+    local expected="$1"
+    local file="$2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        echo "$expected  $file" | sha256sum -c --status 2>/dev/null
+    elif command -v shasum >/dev/null 2>&1; then
+        echo "$expected  $file" | shasum -a 256 -c --status 2>/dev/null
+    else
+        echo "Error: sha256sum or shasum is required to verify downloads." >&2
+        return 1
+    fi
+}
+
+# Deploy the pinned DXVK 2.4 release first. System DXVK builds are only a fallback:
+# newer snapshots such as DXVK 3.2.1 crash Rhino 9 at startup with WPF hardware
+# rendering, and RHINO_WPF=software cannot render WPF 3D windows (Octopus).
+deploy_pinned_dxvk() {
+    echo "      Fetching pinned DXVK 2.4 release archive..."
+    DXVK_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/rhino-linux"
+    DXVK_TARBALL="$DXVK_CACHE_DIR/dxvk-2.4.tar.gz"
+    DXVK_URL="https://github.com/doitsujin/dxvk/releases/download/v2.4/dxvk-2.4.tar.gz"
+    DXVK_SHA256="784eb023fb8da8868aa562c30ef5562989211fc9fda6bc5155d95e28049fccc7"
+
+    mkdir -p "$DXVK_CACHE_DIR"
+    if [ ! -f "$DXVK_TARBALL" ] || ! verify_sha256 "$DXVK_SHA256" "$DXVK_TARBALL"; then
+        temp_dl="$DXVK_TARBALL.part.$$"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o "$temp_dl" "$DXVK_URL" || true
+        elif command -v wget >/dev/null 2>&1; then
+            wget --tries=4 --waitretry=5 -O "$temp_dl" "$DXVK_URL" || true
+        fi
+        if [ -f "$temp_dl" ] && verify_sha256 "$DXVK_SHA256" "$temp_dl"; then
+            mv -f "$temp_dl" "$DXVK_TARBALL"
+        else
+            if [ -f "$temp_dl" ]; then
+                echo "Warning: DXVK download verification failed." >&2
+            fi
+            rm -f "$temp_dl"
+        fi
+    fi
+
+    if [ -f "$DXVK_TARBALL" ] && verify_sha256 "$DXVK_SHA256" "$DXVK_TARBALL"; then
+        temp_extract="$(mktemp -d)"
+        if tar -xzf "$DXVK_TARBALL" -C "$temp_extract" \
+            && deploy_dxvk_from_dir "$temp_extract/dxvk-2.4/x64"; then
+            DXVK_DEPLOYED=1
+        fi
+        rm -rf "$temp_extract"
+    fi
+}
+
 DXVK_DEPLOYED=0
 
 if [ -n "$CUSTOM_DXVK_DIR" ] && deploy_dxvk_from_dir "$CUSTOM_DXVK_DIR"; then
     DXVK_DEPLOYED=1
+fi
+
+if [ "$DXVK_DEPLOYED" -eq 0 ]; then
+    deploy_pinned_dxvk
 fi
 
 if [ "$DXVK_DEPLOYED" -eq 0 ]; then
@@ -391,52 +446,6 @@ if [ "$DXVK_DEPLOYED" -eq 0 ] && command -v setup_dxvk >/dev/null 2>&1; then
     WINEPREFIX="$TARGET_PREFIX" setup_dxvk install 2>/dev/null || true
     if is_dxvk_dll "$SYSTEM32_DIR/d3d11.dll"; then
         DXVK_DEPLOYED=1
-    fi
-fi
-
-verify_sha256() {
-    local expected="$1"
-    local file="$2"
-    if command -v sha256sum >/dev/null 2>&1; then
-        echo "$expected  $file" | sha256sum -c --status 2>/dev/null
-    elif command -v shasum >/dev/null 2>&1; then
-        echo "$expected  $file" | shasum -a 256 -c --status 2>/dev/null
-    else
-        echo "Error: sha256sum or shasum is required to verify downloads." >&2
-        return 1
-    fi
-}
-
-if [ "$DXVK_DEPLOYED" -eq 0 ] && ! is_dxvk_dll "$SYSTEM32_DIR/d3d11.dll"; then
-    echo "      Fetching pinned DXVK 2.4 release archive..."
-    DXVK_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/rhino-linux"
-    DXVK_TARBALL="$DXVK_CACHE_DIR/dxvk-2.4.tar.gz"
-    DXVK_URL="https://github.com/doitsujin/dxvk/releases/download/v2.4/dxvk-2.4.tar.gz"
-    DXVK_SHA256="784eb023fb8da8868aa562c30ef5562989211fc9fda6bc5155d95e28049fccc7"
-
-    mkdir -p "$DXVK_CACHE_DIR"
-    if [ ! -f "$DXVK_TARBALL" ] || ! verify_sha256 "$DXVK_SHA256" "$DXVK_TARBALL"; then
-        temp_dl="$DXVK_TARBALL.part.$$"
-        if command -v curl >/dev/null 2>&1; then
-            curl -fL --retry 3 --retry-delay 5 --retry-all-errors -o "$temp_dl" "$DXVK_URL"
-        elif command -v wget >/dev/null 2>&1; then
-            wget --tries=4 --waitretry=5 -O "$temp_dl" "$DXVK_URL"
-        fi
-        if verify_sha256 "$DXVK_SHA256" "$temp_dl"; then
-            mv -f "$temp_dl" "$DXVK_TARBALL"
-        else
-            echo "Warning: DXVK download verification failed." >&2
-            rm -f "$temp_dl"
-        fi
-    fi
-
-    if [ -f "$DXVK_TARBALL" ]; then
-        temp_extract="$(mktemp -d)"
-        tar -xzf "$DXVK_TARBALL" -C "$temp_extract"
-        if deploy_dxvk_from_dir "$temp_extract/dxvk-2.4/x64"; then
-            DXVK_DEPLOYED=1
-        fi
-        rm -rf "$temp_extract"
     fi
 fi
 
