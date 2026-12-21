@@ -7,6 +7,6 @@ Icon=io.github.jabern.RhinoOnLinux
 Terminal=false
 Type=Application
 Categories=Graphics;3DGraphics;Engineering;
-MimeType=application/x-3dm;application/x-grasshopper-definition;
+MimeType=application/x-3dm;
 NoDisplay=true
 StartupNotify=true

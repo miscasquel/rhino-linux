@@ -22,12 +22,4 @@
     <comment>Grasshopper user object</comment>
     <glob pattern="*.ghuser"/>
   </mime-type>
-  <mime-type type="application/x-grasshopper-definition">
-    <comment>Grasshopper definition</comment>
-    <glob pattern="*.gh"/>
-    <glob pattern="*.ghx"/>
-    <glob pattern="*.ghcluster"/>
-    <glob pattern="*.ghlayout"/>
-    <glob pattern="*.ghlink"/>
-  </mime-type>
 </mime-info>

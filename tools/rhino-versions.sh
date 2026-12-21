@@ -229,7 +229,7 @@ Icon=$icon
 Terminal=false
 Type=Application
 Categories=Graphics;3DGraphics;Engineering;
-MimeType=application/x-3dm;application/x-grasshopper-definition;
+MimeType=application/x-3dm;
 StartupWMClass=rhino$v
 StartupNotify=true
 ENTRY

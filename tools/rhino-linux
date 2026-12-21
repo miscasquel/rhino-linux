@@ -12,12 +12,6 @@
 #
 set -euo pipefail
 
-# Wine's ICU globalization path crashes .NET culture enumeration
-# (WineHQ bug 59679). Rhino 8 already forces NLS, and Karamba3D calls
-# CultureInfo.GetCultures(); without this, Rhino 9 aborts components with
-# CultureNotFoundException 'en-us-posix' and Grasshopper shows loading errors.
-export DOTNET_SYSTEM_GLOBALIZATION_USENLS="${DOTNET_SYSTEM_GLOBALIZATION_USENLS:-1}"
-
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
 # Explicit environment variables take precedence over saved config
