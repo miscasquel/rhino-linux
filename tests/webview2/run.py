@@ -52,6 +52,73 @@ def screenshot(env, png):
     subprocess.run([sys.executable, str(HERE / "xshot.py"), "shot", str(png)], env=env, capture_output=True)
 
 
+def send_input(env, ready, out):
+    """An input step of the test script: presses "w" (up to three times) in the window it names and clicks at the
+    point it gives, with X events, and notes the window's X event mask. On the hidden screen
+    mutter takes the X focus back after a key and its pointer clicks don't reach Wine, so the
+    window is activated for the key and the click is sent to the window (XSendEvent, which X
+    delivers only if the window selects ButtonPress, as the real click would need)."""
+    want = json.loads(ready.read_text())
+    sent = {"window": None, "mask": None}
+    for _ in range(10):  # a window made top-level again may take a moment to be mapped
+        found = subprocess.run([sys.executable, str(HERE / "xshot.py"), "mask", want["title"]], env=env,
+                               capture_output=True, text=True).stdout.split()
+        if found:
+            break
+        time.sleep(1)
+    if found:
+        wid, m = str(int(found[0], 16)), int(found[1], 16)
+        sent["window"] = found[0]
+        sent["keys"], sent["buttons"] = bool(m & 0x1), bool(m & 0x4)  # KeyPressMask, ButtonPressMask
+        sent["mask"] = "%s (keys %s, buttons %s)" % (found[1], "yes" if m & 0x1 else "NO",
+                                                     "yes" if m & 0x4 else "NO")
+        def xd(*a):  # (a window mutter never activates must not hang the run)
+            try:
+                subprocess.run(["xdotool", *a], env=env, capture_output=True, timeout=15)
+            except subprocess.TimeoutExpired:
+                sent.setdefault("timeouts", []).append(a[0])
+        for _ in range(3):  # mutter sometimes takes the focus before the key; one "w" must arrive
+            xd("windowactivate", "--sync", wid)
+            time.sleep(0.3)
+            xd("key", "w")
+            time.sleep(0.3)
+        xd("mousemove", "--sync", str(want["x"]), str(want["y"]))
+        time.sleep(0.3)
+        xd("click", "--window", wid, "1")
+        time.sleep(1)
+        screenshot(env, out / (ready.stem + ".png"))
+        if want.get("xtree"):  # every X window, for a step that failed
+            with open(out / (ready.stem + ".xtree.txt"), "w") as f:
+                try:
+                    subprocess.run([sys.executable, str(HERE / "xshot.py"), "xtree"], env=env, stdout=f,
+                                   stderr=subprocess.STDOUT, timeout=60)
+                except subprocess.TimeoutExpired:
+                    f.write("timed out\n")
+            with open(out / (ready.stem + ".pixels.txt"), "w") as f:
+                try:
+                    subprocess.run([sys.executable, str(HERE / "xshot.py"), "pixels"], env=env, stdout=f,
+                                   stderr=subprocess.STDOUT, timeout=60)
+                except subprocess.TimeoutExpired:
+                    f.write("timed out\n")
+        if want.get("probe"):  # the screen's pixel there (the page's colour if it shows)
+            try:
+                from PIL import Image
+                with Image.open(out / (ready.stem + ".png")) as im:
+                    sent["pixel"] = list(im.convert("RGB").getpixel(tuple(want["probe"])))
+            except (ImportError, OSError, IndexError) as e:
+                sent["pixel"] = None
+                sent["pixel_error"] = str(e)
+    else:
+        sent["tree"] = subprocess.run([sys.executable, str(HERE / "xshot.py"), "tree"], env=env,
+                                      capture_output=True, text=True).stdout
+        screenshot(env, out / (ready.stem + ".png"))
+    done = ready.with_suffix(".done")
+    done.with_suffix(".tmp").write_text(json.dumps(sent))
+    done.with_suffix(".tmp").rename(done)
+    ready.unlink()
+    return sent
+
+
 def browser_processes(prefix, wine_dir):
     """The browser processes Rhino started: Edge's msedgewebview2.exe in this prefix
     (by its WINEPREFIX), and WebView2-Linux's wv2host from this Wine (by its program
@@ -98,11 +165,36 @@ def start_screen(out):
 
 
 def stop(proc):
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(10)
-    except Exception:
-        pass
+    """Stops the hidden screen: dbus-run-session, mutter and everything they started.
+    start_screen() puts them in a session of their own, so every process in it has
+    proc.pid as its process group, even mutter after dbus-run-session has exited (it
+    then keeps the screen's name and lock, and the next run's screen fails to start).
+    Signals the group, waits until no member is left, and kills what's left."""
+    def members():
+        found = []
+        for p in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                fields = open("/proc/%s/stat" % p).read().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            if int(fields[2]) == proc.pid and fields[0] != "Z":   # pgrp, state
+                found.append(int(p))
+        return found
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+        try:
+            proc.wait(5)
+        except Exception:
+            pass
+        end = time.time() + 10
+        while time.time() < end and members():
+            time.sleep(0.2)
+        if not members():
+            return
+    print("warning: the hidden screen's processes %s did not exit" % members(), file=sys.stderr)
 
 
 def main():
@@ -183,6 +275,8 @@ def main():
                                env=env, capture_output=True)
                 summary["license_prompt"] = "answered Yes"
                 time.sleep(3)
+            for ready in sorted(tdir.glob("input-*.ready")):
+                summary.setdefault("input", {})[ready.stem[6:]] = send_input(env, ready, out)
             for step in list(pending):
                 if (tdir / ("step-%s.ready" % step)).exists():
                     png = out / ("%s.png" % step)
@@ -213,6 +307,8 @@ def main():
         summary["rhino"], summary["results"], summary["api_done"] = r["rhino"], r["results"], r["done"]
         if (tdir / "capture.png").exists():
             shutil.copy(tdir / "capture.png", out / "capture.png")
+        for f in tdir.glob("windows-*.txt"):  # window dumps of a failed step
+            shutil.copy(f, out / f.name)
     else:
         summary["results"], summary["api_done"] = [], False
     crash = list(prefix.glob("drive_c/users/*/Desktop/RhinoDotNetCrash.txt"))
@@ -231,6 +327,8 @@ def main():
                                          str(t["detail"]).splitlines()[0][:90]))
     for step, s in summary["steps"].items():
         print("  UI   %-62s %s" % (step, s["processes"]))
+    for step, s in summary.get("input", {}).items():
+        print("  X    %-62s %s%s" % ("input " + step, s["mask"], ", pixel %s" % (s["pixel"],) if "pixel" in s else ""))
     print("  browser processes as expected (%s only): %s" % (expect, summary["browser_ok"]))
     print("  crash log written: %s" % (summary["crash_log"] or "no"))
     ok = summary["api_done"] and not failed and summary["browser_ok"] and not summary["crash_log"] \
